@@ -190,6 +190,45 @@ fn the_real_time_side_never_touches_the_allocator() {
 }
 
 #[test]
+fn what_the_real_time_side_gives_back_is_freed_on_the_control_side() {
+    let (mut collector, mut give_back) = rt::give_back::<Box<[u64; 64]>>(2);
+    let (send, mut boxes) = rt::commands::<Box<[u64; 64]>>(2);
+    let mut current = Box::new([0u64; 64]);
+
+    for round in 1..=50u64 {
+        // The control side: room for the old one to come back, then the new one.
+        collector.reserve().unwrap();
+        send.send(Box::new([round; 64])).unwrap();
+        // The real-time side swaps it in and gives the old one back: no allocation, no free.
+        rt::assert_no_alloc(|| {
+            let new = boxes.pop().expect("sent");
+            give_back.give(std::mem::replace(&mut current, new));
+        });
+        assert_eq!(collector.collect(), 1);
+    }
+    assert_eq!((current[0], collector.in_flight()), (50, 0));
+}
+
+#[test]
+fn the_control_side_is_told_when_too_much_is_out() {
+    let (mut collector, mut give_back) = rt::give_back::<Box<u8>>(2);
+    collector.reserve().unwrap();
+    collector.reserve().unwrap();
+    assert_eq!(collector.reserve(), Err(rt::Busy { in_flight: 2 }), "nothing has come back");
+
+    give_back.give(Box::new(1));
+    assert_eq!(collector.reserve(), Ok(()), "reserving collects first");
+    assert_eq!(collector.in_flight(), 2);
+}
+
+#[test]
+fn a_host_sets_the_latency_of_a_processor_it_runs_behind_dyn() {
+    let (meter, record) = rt::block_meter("reverb");
+    record.set_latency(256);
+    assert_eq!(meter.latency_frames(), 256);
+}
+
+#[test]
 fn allocations_are_counted_per_thread() {
     let ((), calls) = rt::allocator_calls(|| drop(std::hint::black_box(vec![1u8; 16])));
     assert_eq!(calls, 2, "one allocation and one free");

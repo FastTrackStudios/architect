@@ -66,6 +66,7 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
 
     let (mut processor_fields, mut controller_fields, mut arguments, mut build, mut processor_init, mut controller_init, mut methods) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut processor_methods = Vec::new();
 
     for f in &fields {
         let (n, ty, field_vis, field_docs) = (&f.name, &f.ty, &f.vis, &f.docs);
@@ -124,7 +125,16 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
                 build.push(quote_spanned!(ty.span()=> let (#control, #real_time) = #rt::state::<#ty>(#n);));
                 controller_fields.push(quote!(#n: #rt::StateReader<#ty>));
                 processor_fields.push(quote!(#n: #rt::StateWriter<#ty>));
-                let subscribe = format_ident!("subscribe_{}", n);
+                let (subscribe, wait_for) = (format_ident!("subscribe_{}", n), format_ident!("wait_for_{}", n));
+                processor_methods.push(quote! {
+                    #(#field_docs)*
+                    ///
+                    /// As this processor last set it. The controller's method of the same name
+                    /// reaches it once it's published; a test can wait for that with `wait_for_<field>`.
+                    #field_vis fn #n(&self) -> #ty {
+                        self.#n.get()
+                    }
+                });
                 methods.push(quote! {
                     #(#field_docs)*
                     ///
@@ -138,6 +148,15 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
                     /// As a channel: `changed().await` returns when the processor changes it. Nobody polls.
                     #field_vis fn #subscribe(&self) -> ::architect::__private::watch::Receiver<#ty> {
                         self.#n.subscribe()
+                    }
+
+                    #(#field_docs)*
+                    ///
+                    /// Blocks until it's `value`, for at most `within`; `false` if it wasn't by then. For a
+                    /// test driving the processor by hand: pass what the processor's method of the same
+                    /// name returns, and this returns the moment subscribers have it. No sleep.
+                    #field_vis fn #wait_for(&self, value: #ty, within: ::std::time::Duration) -> bool {
+                        self.#n.wait_for(value, within)
                     }
                 });
             }
@@ -226,6 +245,8 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
                 self.__meter.set_latency(#rt::Processor::latency_frames(self));
                 __result
             }
+
+            #(#processor_methods)*
         }
 
         impl #rt::Metered for #processor {

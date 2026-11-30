@@ -146,6 +146,32 @@ fn the_host_can_list_a_processor() {
     assert_eq!((meter.stats().blocks, meter.stats().over_budget), (2, 0));
 }
 
+#[test]
+fn a_test_waits_for_published_state_without_sleeping() {
+    let (controller, mut processor) = transport();
+    controller.execute(Action::Play).unwrap();
+    processor.process(480);
+
+    // What the processor set, read on its own side, then waited for on the other.
+    let set = processor.playback();
+    assert!(set.playing);
+    assert!(controller.wait_for_playback(set, Duration::from_secs(2)), "the state pump publishes it");
+    assert_eq!(controller.playback(), set);
+
+    // A state that never comes: the wait ends at its limit, with `false`.
+    let never = Playback { playing: true, bpm: 1.0 };
+    assert!(!controller.wait_for_playback(never, Duration::from_millis(20)));
+}
+
+#[test]
+fn a_meter_says_which_one_it_is() {
+    let (first, _a) = transport();
+    let (second, _b) = transport();
+    first.meter().set_label("drums transport");
+    assert_eq!(first.meter().label().as_deref(), Some("drums transport"), "every clone sees it");
+    assert_eq!((second.meter().name(), second.meter().label()), ("transport", None), "the kind is shared, the label isn't");
+}
+
 // ── a clip player: a value in, a measurement out, a declared delay ──
 
 /// Plays whatever is under the playhead.

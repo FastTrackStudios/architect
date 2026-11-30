@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! [package.metadata.style]
-//! kind = "contract"   # contract | library | impl | fake | ui | assembly | app | tool
+//! kind = "contract"   # contract | library | impl | fake | conformance | ui | assembly | app | tool
 //! ```
 //!
 //! and `cargo xtask layout` fails on anything the layout doesn't allow:
@@ -21,8 +21,15 @@
 //! 5. **Folders**, when the workspace opts in: `foundation/<crate>`,
 //!    `features/<area>/<feature>/<crate>`, `apps/<crate>`.
 //! 6. **The budget.** `layout-budget.txt` records how many crates each crate
-//!    recompiles. A count that goes up fails, until someone records it on
-//!    purpose (`cargo xtask layout --record`) and says why.
+//!    recompiles ([`rebuilds`]). A count that goes up fails, until someone
+//!    records it on purpose (`cargo xtask layout --record`) and says why.
+//! 7. **Conformance.** Every crate that implements a contract's trait runs
+//!    the contract's suite (`<contract>-conformance`, kind `conformance`),
+//!    and every implemented trait has one, or says why not
+//!    (`// conformance:none.` above it). See [`conformance`].
+//! 8. **A cap on implementations**, when the workspace sets one: an
+//!    implementation that recompiles more crates than `impl-recompile-limit`
+//!    fails, whatever the budget file says ([`over_limit`]).
 //!
 //! Options, in the workspace's root manifest:
 //!
@@ -30,19 +37,33 @@
 //! [workspace.metadata.style]
 //! contract-allow = ["serde", "thiserror"]   # outside crates a contract may use
 //! folders = "features"                        # turn on rule 5
+//! impl-recompile-limit = 3                    # turn on rule 8
 //! ```
 //!
+//! A workspace member is known by its folder, not its name: a member called
+//! `time` is not crates.io's `time`, which another member may depend on.
+//!
 //! The rules are pure functions over a small model ([`Crate`]), so they're
-//! tested without a workspace.
+//! tested without a workspace. An xtask with a rule of its own loads once
+//! and adds to the list:
+//!
+//! ```ignore
+//! let (crates, options) = layout::load(root)?;
+//! let mut errors = layout::check_all(root, &crates, &options);
+//! errors.extend(my_rule(&crates));
+//! layout::report(crates.len(), &errors)
+//! ```
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
 use serde_json::Value;
+
+pub mod conformance;
 
 const BUDGET_FILE: &str = "layout-budget.txt";
 /// On a line (or the one above) to allow one exception, with the reason after it.
@@ -54,6 +75,8 @@ pub enum Kind {
     Library,
     Impl,
     Fake,
+    /// A contract's promises, as tests every implementation runs.
+    Conformance,
     Ui,
     Assembly,
     App,
@@ -67,6 +90,7 @@ impl Kind {
             "library" => Kind::Library,
             "impl" => Kind::Impl,
             "fake" => Kind::Fake,
+            "conformance" => Kind::Conformance,
             "ui" => Kind::Ui,
             "assembly" => Kind::Assembly,
             "app" => Kind::App,
@@ -81,6 +105,7 @@ impl Kind {
             Kind::Library => "library",
             Kind::Impl => "impl",
             Kind::Fake => "fake",
+            Kind::Conformance => "conformance",
             Kind::Ui => "ui",
             Kind::Assembly => "assembly",
             Kind::App => "app",
@@ -90,7 +115,8 @@ impl Kind {
 }
 
 /// The whole design in one table: what a crate of each kind may depend on.
-/// A fake is also allowed from anyone's tests (see [`check`]).
+/// A fake is also allowed from anyone's tests, and a conformance suite
+/// only from tests (see [`check`]).
 pub fn may_depend_on(kind: Kind) -> &'static [Kind] {
     use Kind::*;
     match kind {
@@ -98,6 +124,7 @@ pub fn may_depend_on(kind: Kind) -> &'static [Kind] {
         Library => &[Contract, Library],
         Impl => &[Contract, Library],
         Fake => &[Contract, Library],
+        Conformance => &[Contract, Library],
         Ui => &[Contract, Library, Ui],
         Assembly => &[Contract, Library, Impl, Fake, Ui],
         App => &[Contract, Library, Ui, Assembly],
@@ -129,6 +156,8 @@ pub struct Options {
     pub contract_allow: Vec<String>,
     /// Check that each crate is in the folder its kind belongs in.
     pub feature_folders: bool,
+    /// The most crates an implementation may recompile (rule 8).
+    pub impl_recompile_limit: Option<usize>,
 }
 
 /// Every way the workspace breaks the layout. Empty means it follows it.
@@ -153,9 +182,9 @@ pub fn check(crates: &[Crate], options: &Options) -> Vec<String> {
         }
         for (dep, dev) in &c.workspace_deps {
             let Some(Some(dep_kind)) = kinds.get(dep.as_str()).copied() else { continue };
-            // A fake is for tests: anyone's but a contract's.
-            let test_fake = *dev && dep_kind == Kind::Fake && kind != Kind::Contract;
-            if !(may_depend_on(kind).contains(&dep_kind) || test_fake) {
+            // A fake or a suite is for tests: anyone's but a contract's.
+            let for_tests = *dev && matches!(dep_kind, Kind::Fake | Kind::Conformance) && kind != Kind::Contract;
+            if !(may_depend_on(kind).contains(&dep_kind) || for_tests) {
                 errors.push(format!("{} ({}) -> {dep} ({}): not allowed. A {} may depend on: {}", c.name, kind.name(), dep_kind.name(), kind.name(), names(may_depend_on(kind))));
             }
         }
@@ -188,7 +217,7 @@ fn folder_problem(kind: Kind, dir: &str) -> Option<&'static str> {
         (Kind::Tool, _) => None,
         (Kind::App | Kind::Assembly, ["apps", _]) => None,
         (Kind::App | Kind::Assembly, _) => Some("apps and assemblies live in apps/<crate>"),
-        (Kind::Contract, ["foundation", _]) => None,
+        (Kind::Contract | Kind::Conformance, ["foundation", _]) => None,
         (_, ["foundation", ..]) => Some("foundation/ holds contracts only, one folder deep"),
         (_, ["features", _area, _feature, _crate]) => None,
         (_, ["features", ..]) => Some("a feature's crates live in features/<area>/<feature>/<crate>"),
@@ -197,28 +226,56 @@ fn folder_problem(kind: Kind, dir: &str) -> Option<&'static str> {
 }
 
 /// How many other crates recompile when each crate is edited: everything
-/// that depends on it, directly or not. Tests don't count.
+/// that depends on it, directly or not.
+///
+/// A dev-dependency counts the crate whose tests use it, and stops there:
+/// its tests are rebuilt, but nothing is built on a crate's tests. So an
+/// implementation used only by an assembly's tests costs that one
+/// assembly, not nothing, and a conformance suite (used only from tests)
+/// counts once and passes nothing on.
 pub fn rebuilds(crates: &[Crate]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut users: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
     for c in crates {
         for (dep, dev) in &c.workspace_deps {
-            if !dev {
-                users.entry(dep.as_str()).or_default().push(c.name.as_str());
-            }
+            users.entry(dep.as_str()).or_default().push((c.name.as_str(), *dev));
         }
     }
     crates
         .iter()
         .map(|c| {
-            let (mut seen, mut todo) = (BTreeSet::new(), vec![c.name.as_str()]);
+            let (mut seen, mut passed, mut todo) = (BTreeSet::new(), BTreeSet::new(), vec![c.name.as_str()]);
             while let Some(next) = todo.pop() {
-                for user in users.get(next).into_iter().flatten() {
-                    if seen.insert(user.to_string()) {
+                for &(user, dev) in users.get(next).into_iter().flatten() {
+                    if user == c.name {
+                        continue; // its own tests, through a crate built on it
+                    }
+                    seen.insert(user.to_string());
+                    if !dev && passed.insert(user) {
                         todo.push(user);
                     }
                 }
             }
             (c.name.clone(), seen)
+        })
+        .collect()
+}
+
+/// Rule 8: every implementation that recompiles more than `limit` crates,
+/// as a sentence naming them. An implementation is used by an assembly and
+/// the apps on it; past the limit, too many apps share one assembly, or an
+/// assembly is built on another.
+pub fn over_limit(crates: &[Crate], rebuilds: &BTreeMap<String, BTreeSet<String>>, limit: usize) -> Vec<String> {
+    crates
+        .iter()
+        .filter(|c| c.kind == Some(Kind::Impl))
+        .filter_map(|c| {
+            let recompiles = rebuilds.get(&c.name).filter(|set| set.len() > limit)?;
+            Some(format!(
+                "{}: an implementation, and editing it recompiles {} crates, more than impl-recompile-limit ({limit}): {}. Only an assembly may depend on it, with few apps on that assembly",
+                c.name,
+                recompiles.len(),
+                recompiles.iter().cloned().collect::<Vec<_>>().join(", ")
+            ))
         })
         .collect()
 }
@@ -296,6 +353,46 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// One package's dependencies, sorted.
+#[derive(Debug, Default, PartialEq)]
+struct Dependencies {
+    /// Workspace members, each with whether it's a dev-dependency.
+    workspace: Vec<(String, bool)>,
+    /// Normal dependencies from outside the workspace.
+    external: Vec<String>,
+    /// How the package's source names its workspace dependencies, for the
+    /// re-export scan.
+    idents: BTreeSet<String>,
+}
+
+/// Sort `cargo metadata`'s dependency list for one package. A dependency is
+/// a workspace member when its path is a member's folder (`members` maps
+/// folder to package name); a crates.io or git crate that happens to share
+/// a member's name is outside.
+fn dependencies(deps: &[Value], members: &BTreeMap<PathBuf, String>) -> Dependencies {
+    let mut sorted = Dependencies::default();
+    for d in deps {
+        let name = d["name"].as_str().unwrap_or_default();
+        let member = d["path"].as_str().and_then(|path| members.get(&canonical(Path::new(path))));
+        match member {
+            Some(member) => {
+                let dev = d["kind"].as_str() == Some("dev");
+                if !dev {
+                    sorted.idents.insert(d["rename"].as_str().unwrap_or(name).replace('-', "_"));
+                }
+                sorted.workspace.push((member.clone(), dev));
+            }
+            None if d["kind"].is_null() => sorted.external.push(name.to_string()),
+            None => {}
+        }
+    }
+    sorted
+}
+
 /// Read the workspace at `root` through `cargo metadata`.
 pub fn load(root: &Path) -> Result<(Vec<Crate>, Options), String> {
     let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -308,31 +405,24 @@ pub fn load(root: &Path) -> Result<(Vec<Crate>, Options), String> {
     }
     let meta: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     let packages = meta["packages"].as_array().cloned().unwrap_or_default();
-    let names: Vec<String> = packages.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect();
-    let idents: BTreeSet<String> = names.iter().map(|n| n.replace('-', "_")).collect();
     let style = &meta["metadata"]["style"];
     let options = Options {
         contract_allow: style["contract-allow"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
         feature_folders: style["folders"].as_str() == Some("features"),
+        impl_recompile_limit: style["impl-recompile-limit"].as_u64().map(|limit| limit as usize),
     };
     let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let folder_of = |p: &Value| Path::new(p["manifest_path"].as_str().unwrap_or_default()).parent().unwrap_or(Path::new("")).to_path_buf();
+    let members: BTreeMap<PathBuf, String> = packages.iter().map(|p| (canonical(&folder_of(p)), p["name"].as_str().unwrap_or_default().to_string())).collect();
 
     let crates = packages
         .iter()
         .map(|p| {
             let name = p["name"].as_str().unwrap_or_default().to_string();
             let kind = p["metadata"]["style"]["kind"].as_str().and_then(Kind::parse);
-            let (mut workspace_deps, mut external_deps) = (Vec::new(), Vec::new());
-            for d in p["dependencies"].as_array().into_iter().flatten() {
-                let dep = d["name"].as_str().unwrap_or_default().to_string();
-                let dev = d["kind"].as_str() == Some("dev");
-                if names.contains(&dep) {
-                    workspace_deps.push((dep, dev));
-                } else if d["kind"].is_null() {
-                    external_deps.push(dep);
-                }
-            }
-            let folder = Path::new(p["manifest_path"].as_str().unwrap_or_default()).parent().unwrap_or(Path::new("")).to_path_buf();
+            let deps = dependencies(p["dependencies"].as_array().map(Vec::as_slice).unwrap_or_default(), &members);
+            let (workspace_deps, external_deps, idents) = (deps.workspace, deps.external, deps.idents);
+            let folder = folder_of(p);
             let dir = folder.strip_prefix(&root).unwrap_or(&folder).to_string_lossy().into_owned();
             let lib = fs::read_to_string(folder.join("src/lib.rs")).unwrap_or_default();
             let no_std = lib.lines().any(|l| l.trim() == "#![no_std]" || l.trim().starts_with("#![cfg_attr(not(") && l.contains("no_std")) && lib.lines().any(|l| l.trim() == "#![forbid(unsafe_code)]");
@@ -390,22 +480,41 @@ pub fn main(root: &Path, args: &[String]) -> ExitCode {
         None => {}
     }
 
-    let mut errors = check(&crates, &options);
-    let recorded = fs::read_to_string(&budget).ok().map(|text| read_budget(&text));
-    if let Some(recorded) = &recorded {
-        errors.extend(over_budget(&now, recorded));
+    let errors = check_all(root, &crates, &options);
+    if errors.is_empty() && !budget.exists() {
+        println!("layout: no budget recorded yet: `cargo xtask layout --record`");
     }
+    report(crates.len(), &errors)
+}
+
+/// Every rule, over a workspace already [`load`]ed from `root`: what
+/// `cargo xtask layout` checks, as values. Empty means it follows them all.
+/// The budget is checked when `layout-budget.txt` exists.
+pub fn check_all(root: &Path, crates: &[Crate], options: &Options) -> Vec<String> {
+    let mut errors = check(crates, options);
+    errors.extend(conformance::check(&conformance::members(root, crates)));
+    let now = rebuilds(crates);
+    if let Ok(text) = fs::read_to_string(root.join(BUDGET_FILE)) {
+        errors.extend(over_budget(&now, &read_budget(&text)));
+    }
+    if let Some(limit) = options.impl_recompile_limit {
+        errors.extend(over_limit(crates, &now, limit));
+    }
+    errors
+}
+
+/// Print `errors` the way `cargo xtask layout` does, and the exit code to
+/// return: failure if there's any.
+pub fn report(crates: usize, errors: &[String]) -> ExitCode {
     if errors.is_empty() {
-        let budget = if recorded.is_some() { ", nothing recompiles more than recorded" } else { " (no budget recorded: `cargo xtask layout --record`)" };
-        println!("layout: {} crates, every dependency edge allowed{budget}", crates.len());
-        ExitCode::SUCCESS
-    } else {
-        for e in &errors {
-            eprintln!("layout: {e}");
-        }
-        eprintln!("layout: {} problem(s)", errors.len());
-        ExitCode::FAILURE
+        println!("layout: {crates} crates, every rule holds");
+        return ExitCode::SUCCESS;
     }
+    for e in errors {
+        eprintln!("layout: {e}");
+    }
+    eprintln!("layout: {} problem(s)", errors.len());
+    ExitCode::FAILURE
 }
 
 #[cfg(test)]
@@ -430,7 +539,7 @@ mod tests {
     fn with(extra: Crate) -> Vec<String> {
         let mut crates = base();
         crates.push(extra);
-        check(&crates, &Options { contract_allow: vec!["serde".into()], feature_folders: false })
+        check(&crates, &Options { contract_allow: vec!["serde".into()], ..Options::default() })
     }
 
     #[test]
@@ -452,6 +561,19 @@ mod tests {
     fn a_screen_depends_on_contracts_never_on_the_wiring() {
         assert_eq!(with(krate("mixer-view", Kind::Ui, &[("transport", false), ("transport-bar", false)])), Vec::<String>::new());
         assert_eq!(with(krate("mixer-view", Kind::Ui, &[("engine-assembly", false)])).len(), 1);
+    }
+
+    #[test]
+    fn a_conformance_suite_is_for_tests_only() {
+        let suite = krate("transport-conformance", Kind::Conformance, &[("transport", false)]);
+        let mut crates = base();
+        crates.push(suite);
+        crates.push(krate("transport-impl", Kind::Impl, &[("transport", false), ("transport-conformance", true)]));
+        assert_eq!(check(&crates, &Options::default()), Vec::<String>::new());
+        // Only tests use it: editing it rebuilds the tests that run it, and nothing past them.
+        assert_eq!(rebuilds(&crates)["transport-conformance"].iter().collect::<Vec<_>>(), ["transport-impl"]);
+        crates.push(krate("transport-other", Kind::Impl, &[("transport-conformance", false)]));
+        assert_eq!(check(&crates, &Options::default()).len(), 1, "not outside tests");
     }
 
     #[test]
@@ -528,5 +650,65 @@ mod tests {
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].starts_with("mixer-view: not in layout-budget.txt"));
         assert!(errors[1].starts_with("transport: editing it now recompiles 6 crates, was 5"));
+    }
+
+    #[test]
+    fn an_implementation_over_the_cap_fails_even_when_recorded() {
+        let mut crates = base();
+        crates.push(krate("studio-mcp", Kind::App, &[("engine-assembly", false)]));
+        let now = rebuilds(&crates);
+        assert_eq!(over_limit(&crates, &now, 3), Vec::<String>::new(), "the assembly and two apps");
+
+        crates.push(krate("stage-viz", Kind::App, &[("engine-assembly", false)]));
+        let now = rebuilds(&crates);
+        assert_eq!(over_budget(&now, &read_budget(&budget_text(&now))), Vec::<String>::new(), "recorded on purpose");
+        let errors = over_limit(&crates, &now, 3);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("transport-engine: an implementation, and editing it recompiles 4 crates, more than impl-recompile-limit (3): app, engine-assembly, stage-viz, studio-mcp"));
+        // A contract is wide by nature: the cap is for implementations.
+        assert!(now["transport"].len() > 3);
+    }
+
+    #[test]
+    fn an_implementation_used_only_by_tests_still_costs_what_it_rebuilds() {
+        let mut crates = base();
+        crates.push(krate("rig-engine", Kind::Impl, &[("transport", false)]));
+        // An assembly that exists for its tests, and an app on it.
+        crates.push(krate("test-assembly", Kind::Assembly, &[("rig-engine", true)]));
+        crates.push(krate("rig", Kind::App, &[("test-assembly", false)]));
+        let now = rebuilds(&crates);
+        assert_eq!(now["rig-engine"].iter().collect::<Vec<_>>(), ["test-assembly"], "its tests rebuild, and nothing is built on tests");
+        // A crate's own tests, reached through a crate built on it, aren't another crate.
+        crates.push(krate("transport-fake-user", Kind::Fake, &[("transport-fake", false)]));
+        crates[2].workspace_deps.push(("transport-fake-user".into(), true));
+        assert!(!rebuilds(&crates)["transport-fake"].contains("transport-fake"));
+    }
+
+    #[test]
+    fn a_member_is_known_by_its_folder_not_its_name() {
+        let members: BTreeMap<PathBuf, String> = [(PathBuf::from("/w/foundation/time"), "time".to_string())].into();
+        let deps: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"name": "time", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": null},
+                {"name": "time", "rename": "clock", "path": "/w/foundation/time", "kind": null},
+                {"name": "time", "path": "/w/foundation/time", "kind": "dev"},
+                {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": "dev"}
+            ]"#,
+        )
+        .unwrap();
+        let sorted = dependencies(&deps, &members);
+        assert_eq!(sorted.workspace, [("time".to_string(), false), ("time".to_string(), true)]);
+        assert_eq!(sorted.external, ["time"]);
+        assert_eq!(sorted.idents.iter().collect::<Vec<_>>(), ["clock"]);
+    }
+
+    #[test]
+    fn check_all_hands_back_every_rule_as_values() {
+        let mut crates = base();
+        crates.push(krate("edit-engine", Kind::Impl, &[("transport-engine", false)]));
+        let options = Options { impl_recompile_limit: Some(1), ..Options::default() };
+        let errors = check_all(Path::new("/nonexistent"), &crates, &options);
+        assert!(errors.iter().any(|e| e.starts_with("edit-engine (impl) -> transport-engine")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("transport-engine: an implementation")), "{errors:?}");
     }
 }

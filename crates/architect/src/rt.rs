@@ -13,6 +13,9 @@
 //! | **State** coming out: only the latest matters, and subscribers are woken | the transport | [`state`] | `triple_buffer`, one small thread, `tokio::sync::watch` |
 //! | A **measurement**: one number, read at the reader's own pace | a peak, a count | [`measure`] | an atomic |
 //!
+//! And one for memory: what the real-time side is finished with goes back
+//! to be freed on the control side, through [`give_back`].
+//!
 //! Every function returns `(control side, real-time side)`. The real-time
 //! side never allocates, frees, locks or waits.
 //!
@@ -95,7 +98,7 @@
 //! |---|---|---|---|
 //! | `#[command]` (or `#[command(capacity = 64)]`) | [`CommandReceiver<T>`] | [`CommandSender<T>`] | `send_<field>(T)` |
 //! | `#[value]` | [`LatestReader<T>`] | [`LatestWriter<T>`] | `set_<field>(T)`, `set_<field>_with(\|buffer\| ..)` |
-//! | `#[state]` | [`StateWriter<T>`] | [`StateReader<T>`] | `<field>()`, `subscribe_<field>()` |
+//! | `#[state]` | [`StateWriter<T>`] | [`StateReader<T>`] | `<field>()`, `subscribe_<field>()`, `wait_for_<field>(T, within)`; and `<field>()` on the processor |
 //! | `#[measure]` | [`MeasureWriter<T>`] | [`MeasureReader<T>`] | `<field>()` |
 //! | `#[control]` | (absent) | [`Shared<T>`] | none: lock it in your own methods |
 //! | (nothing) | `T` | (absent) | none |
@@ -183,10 +186,13 @@ use std::{
     boxed::Box,
     cell::Cell,
     fmt,
+    future::Future,
+    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
+    task::{Context, Poll, Wake, Waker},
     thread::{self, Thread},
     thread_local,
     time::{Duration, Instant},
@@ -426,6 +432,52 @@ impl<T: Clone> StateReader<T> {
     pub fn subscribe(&self) -> watch::Receiver<T> {
         self.0.clone()
     }
+
+    /// Block this thread until the state is `value`, for at most `within`.
+    /// `false` if it wasn't by then, or the real-time side is gone first.
+    ///
+    /// For a test that drives the processor by hand: set the state in a
+    /// block, then wait here for what the processor set
+    /// (`processor.<field>()`) to reach subscribers. It wakes the moment it
+    /// does: no sleep, and no async runtime needed.
+    pub fn wait_for(&self, value: T, within: Duration) -> bool
+    where
+        T: PartialEq,
+    {
+        let deadline = Instant::now() + within;
+        let mut receiver = self.0.clone();
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        loop {
+            if *receiver.borrow_and_update() == value {
+                return true;
+            }
+            let closed = {
+                let mut changed = pin!(receiver.changed());
+                loop {
+                    match changed.as_mut().poll(&mut context) {
+                        Poll::Ready(result) => break result.is_err(),
+                        Poll::Pending => match deadline.checked_duration_since(Instant::now()) {
+                            Some(left) if !left.is_zero() => thread::park_timeout(left),
+                            _ => return false,
+                        },
+                    }
+                }
+            };
+            if closed {
+                return *receiver.borrow() == value;
+            }
+        }
+    }
+}
+
+/// Wakes a thread blocked in [`StateReader::wait_for`].
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 // ── measure: real-time → control, one number ────────────────────────────
@@ -527,6 +579,100 @@ impl<T> Shared<T> {
     }
 }
 
+// ── give back: real-time → control, memory to free ──────────────────────
+
+/// A way back for what the real-time side has finished with (a replaced
+/// schedule, a removed processor, an old buffer), so it's freed on the
+/// control side and never on the real-time thread.
+///
+/// The bound is built in: the control side [`reserve`](Collector::reserve)s
+/// a place before it hands the real-time side anything that will come back,
+/// and is told [`Busy`] once `capacity` are out. So the queue back always
+/// has room, and [`GiveBack::give`] never fails and never frees.
+///
+/// ```
+/// use architect::rt;
+///
+/// let (mut collector, mut give_back) = rt::give_back::<Box<[f32]>>(2);
+/// let (send, mut buffers) = rt::commands::<Box<[f32]>>(2);
+///
+/// collector.reserve().unwrap();                  // the control side: room for it to come back
+/// send.send(vec![0.0; 256].into()).unwrap();
+///
+/// let mut current: Box<[f32]> = vec![0.0; 64].into();
+/// if let Some(new) = buffers.pop() {             // the real-time thread
+///     give_back.give(std::mem::replace(&mut current, new));
+/// }
+///
+/// assert_eq!(collector.collect(), 1);            // the old buffer is freed here
+/// assert_eq!(collector.in_flight(), 0);
+/// ```
+pub fn give_back<T: Send>(capacity: usize) -> (Collector<T>, GiveBack<T>) {
+    let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+    (Collector { returns: consumer, in_flight: 0, capacity }, GiveBack(producer))
+}
+
+/// `capacity` things are already out to the real-time side: collect what
+/// comes back (or wait for its next block) before handing it more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{in_flight} given to the real-time side haven't come back yet")]
+pub struct Busy {
+    pub in_flight: usize,
+}
+
+/// The control side of [`give_back`]: it frees what comes back.
+pub struct Collector<T> {
+    returns: rtrb::Consumer<T>,
+    in_flight: usize,
+    capacity: usize,
+}
+
+impl<T> Collector<T> {
+    /// Make room for one more thing to come back, before handing the
+    /// real-time side what it will replace. Collects first; [`Busy`] when
+    /// `capacity` are still out.
+    pub fn reserve(&mut self) -> Result<(), Busy> {
+        self.collect();
+        if self.in_flight >= self.capacity {
+            return Err(Busy { in_flight: self.in_flight });
+        }
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// Free everything that has come back, here. Returns how many. Call it
+    /// on a timer too, so memory is freed when nothing is being changed.
+    pub fn collect(&mut self) -> usize {
+        let mut collected = 0;
+        while let Ok(returned) = self.returns.pop() {
+            drop(returned);
+            collected += 1;
+        }
+        self.in_flight = self.in_flight.saturating_sub(collected);
+        collected
+    }
+
+    /// How many places are reserved and not yet collected.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+}
+
+/// The real-time side of [`give_back`].
+pub struct GiveBack<T>(rtrb::Producer<T>);
+
+impl<T> GiveBack<T> {
+    /// Send `finished` back to be freed. Real-time safe: never allocates,
+    /// frees or waits. There's room for everything the control side
+    /// reserved; given more than that, the extra is dropped here, which
+    /// frees on this thread, so don't.
+    pub fn give(&mut self, finished: T) {
+        if let Err(rtrb::PushError::Full(finished)) = self.0.push(finished) {
+            drop(finished);
+        }
+    }
+}
+
 // ── block meter: how long each block took ───────────────────────────────
 
 const BUCKETS: usize = 32;
@@ -540,6 +686,8 @@ struct BlockTotals {
     max_nanos: AtomicU64,
     over_budget: AtomicU64,
     latency_frames: AtomicU32,
+    /// Which one this is, when there are many of a kind. Control side only.
+    label: Mutex<Option<Arc<str>>>,
     /// `buckets[n]` counts blocks that took under 2ⁿ microseconds (and not under 2ⁿ⁻¹).
     buckets: [AtomicU64; BUCKETS],
 }
@@ -583,7 +731,10 @@ impl BlockRecorder {
         result
     }
 
-    #[doc(hidden)]
+    /// Say how many frames the processor delays its output by, for the
+    /// [`Meter`] to report. A host that runs processors behind `dyn` (a
+    /// graph) reads each one's latency once and sets it here; [`Timed`] and
+    /// generated processors set it on every block.
     pub fn set_latency(&self, frames: u32) {
         self.0.latency_frames.store(frames, Relaxed);
     }
@@ -695,9 +846,22 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// The processor's name ([`Processor::NAME`]).
+    /// The processor's name ([`Processor::NAME`]): what kind it is.
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Say which one this is, when a host runs many of a kind (a graph's
+    /// gains): `"vocal gain"`, a node id. Every clone of this meter, and
+    /// every meter from the same recorder, sees it. The real-time side
+    /// never touches it.
+    pub fn set_label(&self, label: impl Into<Arc<str>>) {
+        *lock(&self.totals.label) = Some(label.into());
+    }
+
+    /// The label set with [`set_label`](Self::set_label), if any.
+    pub fn label(&self) -> Option<Arc<str>> {
+        lock(&self.totals.label).clone()
     }
 
     /// What the processor last said it delays its output by.
