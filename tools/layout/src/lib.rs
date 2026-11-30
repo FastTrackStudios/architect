@@ -317,9 +317,24 @@ fn read_budget(text: &str) -> BTreeMap<String, usize> {
 
 // ── reading a real workspace ─────────────────────────────────────────────
 
+/// The modules a source file declares (`mod lyrics;`, `pub(crate) mod time {`).
+fn modules(source: &str) -> impl Iterator<Item = String> + '_ {
+    source.lines().filter_map(|line| {
+        let code = line.trim();
+        let code = code.strip_prefix("pub").map_or(code, |rest| if rest.starts_with('(') { rest.split_once(')').map_or("", |(_, after)| after) } else { rest }).trim_start();
+        let name: String = code.strip_prefix("mod ")?.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        (!name.is_empty()).then_some(name)
+    })
+}
+
 /// What a source file does that the layout forbids: `pub use` of another
 /// workspace crate, and process-wide instances. Stops at the file's tests.
-fn scan(source: &str, file: &str, me: &str, workspace: &BTreeSet<String>, reexports: &mut Vec<(String, String)>, statics: &mut Vec<String>) {
+///
+/// `modules` are the names the crate declares with `mod`: `pub use
+/// lyrics::Line` names its own module, even when a workspace crate is
+/// called `lyrics`. Only `pub use ::lyrics::Line` then means the crate.
+/// (`self::`, `crate::` and `super::` paths never name a crate.)
+fn scan(source: &str, file: &str, me: &str, workspace: &BTreeSet<String>, modules: &BTreeSet<String>, reexports: &mut Vec<(String, String)>, statics: &mut Vec<String>) {
     let mut previous = "";
     for (n, line) in source.lines().enumerate() {
         let code = line.trim();
@@ -329,7 +344,8 @@ fn scan(source: &str, file: &str, me: &str, workspace: &BTreeSet<String>, reexpo
         let allowed = |what: &str| line.contains(&format!("{ALLOW}({what})")) || previous.contains(&format!("{ALLOW}({what})"));
         if let Some(path) = code.strip_prefix("pub use ").or_else(|| code.strip_prefix("pub extern crate ")) {
             let first: String = path.trim_start_matches("::").chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-            if first != me && workspace.contains(&first) && !allowed("re-export") {
+            let own_module = !path.starts_with("::") && modules.contains(&first);
+            if first != me && workspace.contains(&first) && !own_module && !allowed("re-export") {
                 reexports.push((first, format!("{file}:{}", n + 1)));
             }
         }
@@ -430,9 +446,11 @@ pub fn load(root: &Path) -> Result<(Vec<Crate>, Options), String> {
             let (mut files, mut reexports, mut statics) = (Vec::new(), Vec::new(), Vec::new());
             rust_files(&folder.join("src"), &mut files);
             files.sort();
-            for file in files {
-                let shown = file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().into_owned();
-                scan(&fs::read_to_string(&file).unwrap_or_default(), &shown, &name.replace('-', "_"), &idents, &mut reexports, &mut statics);
+            let sources: Vec<(PathBuf, String)> = files.into_iter().map(|file| { let text = fs::read_to_string(&file).unwrap_or_default(); (file, text) }).collect();
+            let declared: BTreeSet<String> = sources.iter().flat_map(|(_, text)| modules(text)).collect();
+            for (file, text) in &sources {
+                let shown = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().into_owned();
+                scan(text, &shown, &name.replace('-', "_"), &idents, &declared, &mut reexports, &mut statics);
             }
             Crate { name, kind, dir, workspace_deps, external_deps, no_std, reexports, statics }
         })
@@ -609,7 +627,7 @@ mod tests {
         let workspace: BTreeSet<String> = ["daw", "daw_control", "daw_standalone"].iter().map(|s| s.to_string()).collect();
         let (mut reexports, mut statics) = (Vec::new(), Vec::new());
         let source = "pub mod rpc {\n    pub use daw_control::*;\n}\npub use std::sync::Arc;\nstatic DAW_INSTANCE: OnceLock<DawInstance> = OnceLock::new();\n// layout:allow(static) the one clock every test shares\nstatic CLOCK: OnceLock<u64> = OnceLock::new();\n#[cfg(test)]\nmod tests { pub use daw_standalone::Engine; }\n";
-        scan(source, "src/lib.rs", "daw", &workspace, &mut reexports, &mut statics);
+        scan(source, "src/lib.rs", "daw", &workspace, &BTreeSet::new(), &mut reexports, &mut statics);
         assert_eq!(reexports, [("daw_control".to_string(), "src/lib.rs:2".to_string())]);
         assert_eq!(statics, ["src/lib.rs:5"]);
 
@@ -710,5 +728,16 @@ mod tests {
         let errors = check_all(Path::new("/nonexistent"), &crates, &options);
         assert!(errors.iter().any(|e| e.starts_with("edit-engine (impl) -> transport-engine")), "{errors:?}");
         assert!(errors.iter().any(|e| e.starts_with("transport-engine: an implementation")), "{errors:?}");
+    }
+
+    #[test]
+    fn a_module_of_the_crate_is_not_a_crate_of_the_workspace() {
+        let workspace: BTreeSet<String> = ["lyrics", "time"].iter().map(|s| s.to_string()).collect();
+        let source = "mod lyrics;\npub(crate) mod time {\n}\npub use lyrics::Line;\npub use time::Bar;\npub use self::lyrics::Verse;\npub use ::lyrics::Song;\n";
+        let declared: BTreeSet<String> = modules(source).collect();
+        assert_eq!(declared.iter().collect::<Vec<_>>(), ["lyrics", "time"]);
+        let (mut reexports, mut statics) = (Vec::new(), Vec::new());
+        scan(source, "src/lib.rs", "music", &workspace, &declared, &mut reexports, &mut statics);
+        assert_eq!(reexports, [("lyrics".to_string(), "src/lib.rs:7".to_string())], "only `::lyrics` names the crate");
     }
 }
