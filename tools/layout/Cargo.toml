@@ -1,10 +1,10 @@
 # The crate-layout check from the style guide, for any workspace's xtask:
 #
-#   layout = { git = "https://github.com/FastTrackStudios/architect", tag = "lean-0.1.0" }
+#   layout = { git = "https://github.com/FastTrackStudios/architect", tag = "lean-0.1.1" }
 #   // in xtask's main:  ["layout", rest @ ..] => layout::main(workspace_root, rest),
 [package]
 name = "layout"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
