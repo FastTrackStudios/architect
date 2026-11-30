@@ -1,0 +1,11 @@
+# architect, lean: the service and processor macros, the real-time crossings,
+# and the crate-layout check. This branch (`lean`) shares no history with
+# `main`; it is what the Studio rewrite depends on, by tag (`lean-x.y.z`).
+[workspace]
+resolver = "3"
+members = ["crates/*", "tools/layout"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"

@@ -1,0 +1,49 @@
+[package]
+name = "architect"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Services as native traits, and real-time processors as pairs, with the wiring generated"
+
+[features]
+# Real-time pairs: `#[architect::processor]` and the crossings in
+# `architect::rt`. Needs std (threads, atomics, a clock).
+rt = ["dep:rtrb", "dep:triple_buffer", "dep:tokio", "dep:thiserror"]
+# `#[architect::service(fake)]`: the generated fakes need std (a lock).
+fake = []
+# A span per service call through `architect::Traced`.
+tracing = ["dep:tracing", "architect-macros/tracing"]
+# `Serialize` for `rt::BlockStats`.
+serde = ["dep:serde"]
+
+[dependencies]
+architect-macros = { path = "../architect-macros" }
+futures-core = { version = "0.3", default-features = false }
+rtrb = { version = "0.4", optional = true }
+triple_buffer = { version = "9", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+thiserror = { version = "2", optional = true }
+tracing = { version = "0.1", default-features = false, optional = true }
+serde = { version = "1", default-features = false, features = ["derive"], optional = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[[test]]
+name = "rt"
+required-features = ["rt"]
+
+[[test]]
+name = "processor"
+required-features = ["rt"]
+
+[[test]]
+name = "fake"
+required-features = ["fake"]
+
+[[test]]
+name = "traced"
+required-features = ["tracing"]

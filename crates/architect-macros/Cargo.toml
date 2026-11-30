@@ -1,0 +1,19 @@
+[package]
+name = "architect-macros"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The macros behind architect: #[service], #[processor], #[derive(Deps)]"
+
+[lib]
+proc-macro = true
+
+[features]
+# Set by `architect/tracing`: `#[service]` also implements the trait for `Traced<T>`.
+tracing = []
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
