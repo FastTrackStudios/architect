@@ -129,8 +129,8 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
                 processor_methods.push(quote! {
                     #(#field_docs)*
                     ///
-                    /// As this processor last set it. The controller's method of the same name
-                    /// reaches it once it's published; a test can wait for that with `wait_for_<field>`.
+                    /// As this processor last set it. The controller's method of the same name reads
+                    /// it as soon as this block returns; subscribers are woken a moment later.
                     #field_vis fn #n(&self) -> #ty {
                         self.#n.get()
                     }
@@ -138,7 +138,8 @@ pub fn expand(attr: TokenStream, input: ItemStruct) -> syn::Result<TokenStream> 
                 methods.push(quote! {
                     #(#field_docs)*
                     ///
-                    /// The latest, as the processor last set it.
+                    /// The latest, as the processor last set it: what a block that has returned set,
+                    /// without waiting for subscribers to be woken.
                     #field_vis fn #n(&self) -> #ty {
                         self.#n.get()
                     }

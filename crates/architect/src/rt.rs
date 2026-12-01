@@ -347,28 +347,30 @@ impl<T: Send> LatestReader<T> {
 /// states in between. They always end on the last.
 ///
 /// One small thread (the pump) moves the latest state into a
-/// `tokio::sync::watch` channel. It sleeps until the real-time side wakes
-/// it, and exits when either side is gone.
+/// `tokio::sync::watch` channel, so subscribers are woken. It sleeps until
+/// the real-time side wakes it, and exits when either side is gone. A read
+/// ([`StateReader::get`]) doesn't wait for the pump: it takes what the last
+/// finished `set` wrote, so a caller that drives the blocks itself (an
+/// offline render, a test) reads the state its last block left.
 ///
 /// `T` is `Copy`, so setting it can't allocate.
 pub fn state<T: StateValue>(initial: T) -> (StateReader<T>, StateWriter<T>) {
-    let (input, mut output) = triple_buffer::triple_buffer(&initial);
+    let (input, output) = triple_buffer::triple_buffer(&initial);
     let (publish, subscribe) = watch::channel(initial);
+    let published = Arc::new(Published { latest: Mutex::new(output), publish });
     let alive = Arc::new(());
     let writer_alive: Weak<()> = Arc::downgrade(&alive);
 
+    let pump_published = Arc::clone(&published);
     let pump = thread::Builder::new()
         .name("architect-state-pump".into())
         .spawn(move || {
+            let published = pump_published;
             loop {
-                if output.updated() {
-                    publish.send_replace(*output.read());
-                }
+                published.catch_up();
                 // Nobody left to tell, or nothing more to say.
-                if publish.is_closed() || writer_alive.strong_count() == 0 {
-                    if output.updated() {
-                        publish.send_replace(*output.read());
-                    }
+                if published.publish.is_closed() || writer_alive.strong_count() == 0 {
+                    published.catch_up();
                     break;
                 }
                 // Sleeps until the real-time side unparks it. The timeout
@@ -380,7 +382,29 @@ pub fn state<T: StateValue>(initial: T) -> (StateReader<T>, StateWriter<T>) {
         .thread()
         .clone();
 
-    (StateReader(subscribe), StateWriter { current: initial, latest: input, pump, _alive: alive })
+    (
+        StateReader { subscribe, published },
+        StateWriter { current: initial, latest: input, pump, _alive: alive },
+    )
+}
+
+/// The control side's end of the slot, shared by the pump and every reader.
+/// Only the control side locks it; the real-time side writes the other end.
+struct Published<T: Send> {
+    latest: Mutex<triple_buffer::Output<T>>,
+    publish: watch::Sender<T>,
+}
+
+impl<T: Copy + Send> Published<T> {
+    /// Move what the real-time side last wrote, if it's new, into the
+    /// channel (waking subscribers). Under the lock, so two callers can't
+    /// publish out of order.
+    fn catch_up(&self) {
+        let mut latest = lock(&self.latest);
+        if latest.updated() {
+            self.publish.send_replace(*latest.read());
+        }
+    }
 }
 
 /// What [`state`] can carry: plain `Copy` data that can be compared.
@@ -419,18 +443,30 @@ impl<T: Copy + PartialEq + Send> StateWriter<T> {
 }
 
 /// The control side of [`state`]. Clone it anywhere.
-#[derive(Clone)]
-pub struct StateReader<T>(watch::Receiver<T>);
+pub struct StateReader<T: Send> {
+    subscribe: watch::Receiver<T>,
+    published: Arc<Published<T>>,
+}
 
-impl<T: Clone> StateReader<T> {
-    /// The latest state.
+impl<T: Send> Clone for StateReader<T> {
+    fn clone(&self) -> Self {
+        StateReader { subscribe: self.subscribe.clone(), published: Arc::clone(&self.published) }
+    }
+}
+
+impl<T: Copy + Send> StateReader<T> {
+    /// The latest state: what the last `set` that has returned wrote, on
+    /// whatever thread made it. Never waits for the pump.
     pub fn get(&self) -> T {
-        self.0.borrow().clone()
+        self.published.catch_up();
+        *self.subscribe.borrow()
     }
 
     /// The state as a channel: `changed().await` returns when it changes.
+    /// It starts from the latest.
     pub fn subscribe(&self) -> watch::Receiver<T> {
-        self.0.clone()
+        self.published.catch_up();
+        self.subscribe.clone()
     }
 
     /// Block this thread until the state is `value`, for at most `within`.
@@ -445,7 +481,7 @@ impl<T: Clone> StateReader<T> {
         T: PartialEq,
     {
         let deadline = Instant::now() + within;
-        let mut receiver = self.0.clone();
+        let mut receiver = self.subscribe();
         let waker = Waker::from(Arc::new(Unpark(thread::current())));
         let mut context = Context::from_waker(&waker);
         loop {

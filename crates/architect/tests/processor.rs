@@ -163,6 +163,35 @@ fn a_test_waits_for_published_state_without_sleeping() {
     assert!(!controller.wait_for_playback(never, Duration::from_millis(20)));
 }
 
+/// The state the processor set in a block that has returned is what the
+/// controller reads next, on any thread: no wait. Before, the read came
+/// from the pump thread's copy, and a caller that drives the blocks itself
+/// (an offline render, a test) read the old state for as many blocks as
+/// it took the OS to run the pump: in Studio, a seek seen as not applied
+/// after 16 blocks in about 1 run in 18. Here, 2,000 times, it was stale
+/// in almost every run.
+#[test]
+fn the_state_a_finished_block_set_is_read_at_once() {
+    for _ in 0..2_000 {
+        let (controller, mut processor) = transport();
+        controller.execute(Action::Play).unwrap();
+        processor.process(480);
+        assert!(controller.playback().playing, "read straight after the block that set it");
+        controller.execute(Action::Stop).unwrap();
+        processor.process(480);
+        assert!(!controller.clone().playback().playing, "and by a clone");
+    }
+}
+
+/// A subscriber made after a block has returned starts from that block's state.
+#[test]
+fn a_new_subscription_starts_from_the_state_a_finished_block_set() {
+    let (controller, mut processor) = transport();
+    controller.execute(Action::Play).unwrap();
+    processor.process(480);
+    assert!(controller.subscribe_playback().borrow().playing);
+}
+
 #[test]
 fn a_meter_says_which_one_it_is() {
     let (first, _a) = transport();
