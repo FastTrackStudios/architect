@@ -224,3 +224,11 @@ fn the_script_tool_is_there_only_with_a_runner_and_runs_through_it() {
 fn resource_templates_carry_query_arguments() {
     assert_eq!(crate::query_args("id=3&text=a%20b+c"), json!({ "id": 3, "text": "a b c" }));
 }
+
+#[test]
+fn an_answer_s_pictures_are_image_content_and_not_in_its_text() {
+    let result = crate::tool_result(Ok(json!({ "width": 2, "_images": [{ "data": "iVBOR", "mimeType": "image/png" }] })));
+    assert_eq!(result["content"][1], json!({ "type": "image", "data": "iVBOR", "mimeType": "image/png" }));
+    assert_eq!(result["structuredContent"], json!({ "width": 2 }));
+    assert!(!result["content"][0]["text"].as_str().unwrap().contains("iVBOR"));
+}

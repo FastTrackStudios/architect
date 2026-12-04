@@ -46,6 +46,11 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05
 /// The generic tools, always offered.
 pub const GENERIC_TOOLS: &[&str] = &["actions", "describe", "run", "batch", "watch", "tools"];
 
+/// An answer's pictures: an op that answers an object with this key
+/// (`[{"data": <base64>, "mimeType": "image/png"}]`) has them sent as image
+/// content, not in its text or structured content.
+pub const IMAGES: &str = "_images";
+
 /// The most calls one batch holds.
 pub const MAX_BATCH: usize = 64;
 
@@ -683,10 +688,19 @@ fn op_tool(op: &Op) -> Value {
 /// content, itself (an object) or `{"result": it}`; a fault as `isError`.
 fn tool_result(answered: Result<Value, Fault>) -> Value {
     match answered {
-        Ok(answer) => {
+        Ok(mut answer) => {
+            let images: Vec<Value> = answer
+                .as_object_mut()
+                .and_then(|fields| fields.remove(IMAGES))
+                .and_then(|images| images.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|image| Some(json!({ "type": "image", "data": image["data"].as_str()?, "mimeType": image["mimeType"].as_str().unwrap_or("image/png") })))
+                .collect();
             let structured = if answer.is_object() { answer.clone() } else { json!({ "result": answer }) };
             let text = if answer.is_null() { "done".to_owned() } else { answer.to_string() };
-            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured, "isError": false })
+            let content: Vec<Value> = std::iter::once(json!({ "type": "text", "text": text })).chain(images).collect();
+            json!({ "content": content, "structuredContent": structured, "isError": false })
         }
         Err(fault) => {
             let mut text = fault.message.clone();
