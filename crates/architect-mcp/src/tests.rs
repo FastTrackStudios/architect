@@ -122,6 +122,9 @@ fn reads_with_no_arguments_are_resources_and_one_reads_as_its_op_answers() {
     let listed = ask(&server, &mut session, "resources/list", json!({}));
     let uris: Vec<&str> = listed["result"]["resources"].as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
     assert_eq!(uris, ["notes://ops", "notes://notes.list", "notes://notes.count"]);
+    assert!(crate::takes_nothing(&json!({ "type": "object", "properties": {} })));
+    assert!(!crate::takes_nothing(&json!({ "type": "object", "properties": { "at": { "type": "number" } } })), "an optional argument is still an argument");
+    assert!(!crate::takes_nothing(&json!({ "type": "object", "allOf": [{ "$ref": "#/$defs/Ask" }] })));
     let read = ask(&server, &mut session, "resources/read", json!({ "uri": "notes://notes.list" }));
     let text = read["result"]["contents"][0]["text"].as_str().unwrap();
     assert_eq!(serde_json::from_str::<Value>(text).unwrap(), notes.call("notes.list", json!({})).unwrap());

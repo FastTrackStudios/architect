@@ -524,7 +524,7 @@ impl Server {
             "description": format!("Every operation {} has: name, summary, effect.", self.name),
             "mimeType": "application/json",
         })];
-        for op in self.reads().filter(|op| required(&op.input).is_empty()) {
+        for op in self.reads().filter(|op| takes_nothing(&op.input)) {
             resources.push(json!({
                 "uri": format!("{}://{}", self.scheme, op.name),
                 "name": op.name,
@@ -539,7 +539,7 @@ impl Server {
         self.reads()
             .filter_map(|op| {
                 let fields = properties(&op.input);
-                (!required(&op.input).is_empty()).then(|| {
+                (!takes_nothing(&op.input)).then(|| {
                     json!({
                         "uriTemplate": format!("{}://{}{{?{}}}", self.scheme, op.name, fields.join(",")),
                         "name": op.name,
@@ -742,11 +742,12 @@ pub fn unknown_argument(schema: &Value, args: &Value) -> Option<String> {
     fields.keys().find(|key| !known.contains_key(*key)).cloned()
 }
 
-fn required(schema: &Value) -> Vec<String> {
-    schema["required"]
-        .as_array()
-        .map(|names| names.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default()
+/// Whether an op's input takes no arguments at all: no fields, and nothing
+/// that could add some (`$ref`, `oneOf`, `anyOf`, `allOf`). Only such a read
+/// is a resource; one that takes any (even all optional) is a template, so a
+/// resource read never misses an argument its op needs.
+fn takes_nothing(schema: &Value) -> bool {
+    schema["properties"].as_object().is_none_or(serde_json::Map::is_empty) && ["oneOf", "anyOf", "allOf", "$ref"].iter().all(|key| schema.get(*key).is_none())
 }
 
 fn properties(schema: &Value) -> Vec<String> {
