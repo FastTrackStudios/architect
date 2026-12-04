@@ -14,11 +14,15 @@ rt = ["dep:rtrb", "dep:triple_buffer", "dep:tokio", "dep:thiserror"]
 fake = []
 # A span per service call through `architect::Traced`.
 tracing = ["dep:tracing", "architect-macros/tracing"]
+# `#[service(surface)]`: a service as an `architect::surface::Surface`
+# (what MCP servers and Luau scripts are made from). Needs std.
+surface = ["dep:architect-surface"]
 # `Serialize` for `rt::BlockStats`.
 serde = ["dep:serde"]
 
 [dependencies]
 architect-macros = { path = "../architect-macros" }
+architect-surface = { path = "../architect-surface", optional = true }
 futures-core = { version = "0.3", default-features = false }
 rtrb = { version = "0.4", optional = true }
 triple_buffer = { version = "9", optional = true }
@@ -29,6 +33,13 @@ serde = { version = "1", default-features = false, features = ["derive"], option
 
 [dev-dependencies]
 futures-util = "0.3"
+# The surface test: a service's surface served over MCP and to a script.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+architect-mcp = { path = "../architect-mcp" }
+architect-luau = { path = "../architect-luau" }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 
@@ -43,6 +54,10 @@ required-features = ["rt"]
 [[test]]
 name = "fake"
 required-features = ["fake"]
+
+[[test]]
+name = "surface"
+required-features = ["surface"]
 
 [[test]]
 name = "traced"

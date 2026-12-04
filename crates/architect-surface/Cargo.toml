@@ -1,0 +1,17 @@
+[package]
+name = "architect-surface"
+version = "0.1.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "What an app can be asked to do, as data: named operations with schemas and effects, one call, typed faults. MCP servers and script bindings are generated from it"
+
+[features]
+# `testing::Notes`: a small surface with undo, for testing what's built on surfaces.
+testing = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1", features = ["derive"] }
+futures-core = { version = "0.3", default-features = false }

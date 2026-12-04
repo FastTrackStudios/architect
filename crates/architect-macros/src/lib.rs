@@ -6,6 +6,7 @@ use syn::parse_macro_input;
 mod deps;
 mod processor;
 mod service;
+mod surface;
 
 /// Turn a trait into a service. See the `architect` crate docs.
 #[proc_macro_attribute]

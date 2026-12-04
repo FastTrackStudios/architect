@@ -122,6 +122,16 @@
 //! built, and every call has a span named `Trait::method`, with the error
 //! recorded in it when a method returns `Err`. See [`Traced`].
 //!
+//! ## A surface for agents and scripts: `#[service(surface)]`
+//!
+//! With the `surface` feature, `#[service(surface)]` also makes
+//! `LibrarySurface<T>`, an [`surface::Surface`]: one op per method
+//! (`library.<method>`), its arguments one object, its `Result`'s error a
+//! typed refusal, `#[read]` / `#[destroys]` its effect, `#[surface(skip)]`
+//! left out. `architect-mcp` serves any surface to a model and
+//! `architect-luau` to a script, so a service needs no code of its own for
+//! either. Argument and answer types need serde and `schemars::JsonSchema`.
+//!
 //! ## Real-time pairs
 //!
 //! [`#[architect::processor]`](macro@processor) and the `rt` module (the
@@ -189,6 +199,11 @@ pub use futures_core::Stream;
 
 #[cfg(feature = "rt")]
 pub mod rt;
+
+/// What an app can be asked to do, as data (`architect-surface`): what
+/// `#[service(surface)]` makes, and MCP and Luau are generated from.
+#[cfg(feature = "surface")]
+pub use architect_surface as surface;
 
 /// What a `Dyn` twin's async method returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -304,6 +319,8 @@ impl<D: ?Sized + Wrap<T>, T> FromService<T> for Arc<D> {
 
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(feature = "surface")]
+    pub use architect_surface as surface;
     pub use alloc::{boxed::Box, sync::Arc};
     pub use core::{future::Future, pin::Pin};
     pub use futures_core::Stream;

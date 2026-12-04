@@ -12,46 +12,57 @@ pub struct Options {
     local: bool,
     /// Also generate `Fake<Trait>`.
     fake: bool,
+    /// Also generate `<Trait>Surface<T>` (an `architect::surface::Surface`).
+    surface: bool,
 }
 
 pub fn parse_options(attr: TokenStream) -> syn::Result<Options> {
     let idents = Punctuated::<Ident, syn::Token![,]>::parse_terminated.parse2(attr)?;
-    let mut options = Options { local: false, fake: false };
+    let mut options = Options { local: false, fake: false, surface: false };
     for ident in idents {
         if ident == "local" {
             options.local = true;
         } else if ident == "fake" {
             options.fake = true;
+        } else if ident == "surface" {
+            options.surface = true;
         } else {
-            return Err(syn::Error::new(ident.span(), "unknown option; the options are `local` and `fake`"));
+            return Err(syn::Error::new(ident.span(), "unknown option; the options are `local`, `fake` and `surface`"));
         }
+    }
+    if options.local && options.surface {
+        return Err(syn::Error::new(Span::call_site(), "a surface is called from any thread: `surface` can't be `local`"));
     }
     Ok(options)
 }
 
-enum Kind {
+pub(crate) enum Kind {
     Sync,
     Async,
     /// A subscription: returns `impl Stream<Item = item>`.
     Stream { item: Box<Type> },
 }
 
-struct Method {
-    name: Ident,
-    kind: Kind,
+pub(crate) struct Method {
+    pub(crate) name: Ident,
+    pub(crate) kind: Kind,
     /// The argument names used in generated bodies: `__a0`, `__a1`, …
     args: Vec<Ident>,
     /// The names as written, for the fake's record of calls.
-    arg_names: Vec<Ident>,
-    arg_types: Vec<Type>,
+    pub(crate) arg_names: Vec<Ident>,
+    pub(crate) arg_types: Vec<Type>,
     /// The signature with arguments renamed, `async` kept.
     sig: Signature,
     /// What the method returns (for a subscription, the `impl Stream` as written).
-    output: Type,
+    pub(crate) output: Type,
     /// `#[fake(skip)]`: the fake panics if this is called.
     fake_skip: bool,
     traced: Traced,
-    docs: Vec<Attribute>,
+    pub(crate) docs: Vec<Attribute>,
+    /// `#[read]` / `#[destroys]`: the op's effect on a surface (else it changes).
+    pub(crate) effect: crate::surface::Effect,
+    /// `#[surface(skip)]`: not an op.
+    pub(crate) surface_skip: bool,
 }
 
 /// `#[traced(..)]` on a method: how `Traced<T>` treats it.
@@ -188,6 +199,7 @@ pub fn expand(mut tr: ItemTrait, options: Options) -> syn::Result<TokenStream> {
 
     let traced = if cfg!(feature = "tracing") { traced(name, &methods, &native_sig) } else { quote!() };
     let fake = if options.fake { fake(vis, name, &methods, &native_sig, local)? } else { quote!() };
+    let surface = if options.surface { crate::surface::expand(vis, name, &methods)? } else { quote!() };
 
     let dyn_doc = format!("The `dyn`-compatible twin of [`{name}`], implemented for every `{name}`. Async methods return a boxed future; sync methods are plain vtable calls.");
     let ref_doc = format!("The handle to hold a [`{name}`] by: `Arc<dyn {dyn_name}>`. It implements `{name}` itself.");
@@ -224,6 +236,7 @@ pub fn expand(mut tr: ItemTrait, options: Options) -> syn::Result<TokenStream> {
 
         #traced
         #fake
+        #surface
     })
 }
 
@@ -273,6 +286,7 @@ fn method(f: &mut TraitItemFn, local: bool) -> syn::Result<Method> {
     if let Some(error) = traced_error {
         return Err(error);
     }
+    let (effect, surface_skip) = crate::surface::take_attributes(&mut f.attrs)?;
     let docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc")).cloned().collect();
 
     let sig = &f.sig;
@@ -326,7 +340,7 @@ fn method(f: &mut TraitItemFn, local: bool) -> syn::Result<Method> {
     if let Some(unknown) = traced.record.iter().find(|recorded| !arg_names.contains(recorded)) {
         return Err(syn::Error::new(unknown.span(), format!("`{unknown}` isn't an argument of `{}`", sig.ident)));
     }
-    Ok(Method { name: sig.ident.clone(), kind, args, arg_names, arg_types, output, sig, fake_skip, traced, docs })
+    Ok(Method { name: sig.ident.clone(), kind, args, arg_names, arg_types, output, sig, fake_skip, traced, docs, effect, surface_skip })
 }
 
 /// `X` in `impl Stream<Item = X> + …`.
@@ -392,7 +406,7 @@ fn output_type(output: &ReturnType) -> Type {
 }
 
 /// `set_tempo` as `SetTempo`.
-fn upper_camel(name: &Ident) -> Ident {
+pub(crate) fn upper_camel(name: &Ident) -> Ident {
     let text: String = name
         .to_string()
         .split('_')
