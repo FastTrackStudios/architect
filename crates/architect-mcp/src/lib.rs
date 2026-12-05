@@ -364,6 +364,14 @@ impl Server {
     fn call_tool(&self, session: &mut Session, params: &Value, notes: &mut Vec<Value>) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        // A generic tool's arguments, checked by name against its own schema:
+        // a mistyped key is refused, never silently ignored.
+        if let Some(tool) = self.generic_tools().into_iter().find(|tool| tool["name"] == name)
+            && let Some(unknown) = unknown_argument(&tool["inputSchema"], &args)
+        {
+            let known: Vec<String> = tool["inputSchema"]["properties"].as_object().map(|fields| fields.keys().cloned().collect()).unwrap_or_default();
+            return tool_result(Err(Fault::bad_arguments(name, format!("there's no argument `{unknown}`; it takes: {}", known.join(", ")))));
+        }
         let answered = match name {
             "actions" => Ok(self.actions(&args)),
             "describe" => self.describe(&args),

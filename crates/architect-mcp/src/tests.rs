@@ -235,3 +235,13 @@ fn an_answer_s_pictures_are_image_content_and_not_in_its_text() {
     assert_eq!(result["structuredContent"], json!({ "width": 2 }));
     assert!(!result["content"][0]["text"].as_str().unwrap().contains("iVBOR"));
 }
+
+#[test]
+fn a_generic_tool_refuses_an_argument_it_does_not_take() {
+    let (server, _) = server();
+    let mut session = Session::default();
+    let refused = call(&server, &mut session, "actions", json!({ "query": "note" }));
+    assert_eq!(refused["isError"], true);
+    assert!(refused["content"][0]["text"].as_str().unwrap().contains("`query`; it takes: "), "{refused}");
+    assert_eq!(call(&server, &mut session, "actions", json!({ "like": "note" }))["isError"], false);
+}
