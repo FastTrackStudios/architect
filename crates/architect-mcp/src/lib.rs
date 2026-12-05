@@ -425,6 +425,9 @@ impl Server {
             Ok(found) => found,
             Err(fault) => match self.op_of_tool(op) {
                 Some(named) => self.surface.op(&named)?,
+                None if GENERIC_TOOLS.contains(&op) || op == "script" => {
+                    return Err(Fault::new(Class::NotFound, format!("`{op}` is a tool of its own, not an op: call the `{op}` tool directly (run and batch take ops: `actions` lists them)")).with_see([op]));
+                }
                 None => return Err(fault),
             },
         };

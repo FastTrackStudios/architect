@@ -103,6 +103,8 @@ fn a_batch_is_one_undo_step_and_a_refused_one_names_its_step_and_leaves_nothing(
     let by_tool = call(&server, &mut session, "batch", json!({ "calls": [{ "name": "notes_add", "args": { "text": "t" } }] }));
     assert_eq!(by_tool["isError"], false, "{by_tool}");
     assert_eq!(call(&server, &mut session, "run", json!({ "name": "notes_count" }))["isError"], false);
+    let generic = call(&server, &mut session, "run", json!({ "name": "actions" }));
+    assert!(generic["structuredContent"]["message"].as_str().unwrap_or_default().contains("is a tool of its own"), "{generic}");
     let refused = call(&server, &mut session, "batch", json!({ "calls": [{ "name": "add", "args": { "text": "c" } }, { "name": "remove", "args": { "id": 9 } }] }));
     assert_eq!(refused["structuredContent"]["detail"]["step"], 1);
     assert_eq!(notes.texts(), ["a", "b", "t"]);
