@@ -417,9 +417,17 @@ impl Server {
             .map(|op| op.name.clone())
     }
 
-    /// Call `op`, its arguments checked by name against its schema first.
+    /// Call `op` (an op's name, or its tool's: `notes_add` is `notes.add`,
+    /// so `run` and `batch` take either), its arguments checked by name
+    /// against its schema first.
     pub fn call_op(&self, op: &str, args: Value) -> Result<Value, Fault> {
-        let found = self.surface.op(op)?;
+        let found = match self.surface.op(op) {
+            Ok(found) => found,
+            Err(fault) => match self.op_of_tool(op) {
+                Some(named) => self.surface.op(&named)?,
+                None => return Err(fault),
+            },
+        };
         if let Some(why) = &found.unavailable {
             return Err(Fault::new(Class::Unavailable, format!("{}: {why}", found.name)));
         }

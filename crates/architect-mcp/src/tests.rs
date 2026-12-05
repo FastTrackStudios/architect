@@ -99,9 +99,13 @@ fn a_batch_is_one_undo_step_and_a_refused_one_names_its_step_and_leaves_nothing(
     let done = call(&server, &mut session, "batch", json!({ "calls": [{ "name": "add", "args": { "text": "a" } }, { "name": "add", "args": { "text": "b" } }] }));
     assert_eq!(done["structuredContent"]["answers"], json!([0, 1]));
     assert_eq!(notes.steps(), 1);
+    // A tool's name is as good as its op's.
+    let by_tool = call(&server, &mut session, "batch", json!({ "calls": [{ "name": "notes_add", "args": { "text": "t" } }] }));
+    assert_eq!(by_tool["isError"], false, "{by_tool}");
+    assert_eq!(call(&server, &mut session, "run", json!({ "name": "notes_count" }))["isError"], false);
     let refused = call(&server, &mut session, "batch", json!({ "calls": [{ "name": "add", "args": { "text": "c" } }, { "name": "remove", "args": { "id": 9 } }] }));
     assert_eq!(refused["structuredContent"]["detail"]["step"], 1);
-    assert_eq!(notes.texts(), ["a", "b"]);
+    assert_eq!(notes.texts(), ["a", "b", "t"]);
 }
 
 #[test]
