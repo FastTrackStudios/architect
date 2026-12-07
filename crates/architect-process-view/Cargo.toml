@@ -1,0 +1,49 @@
+[package]
+name = "architect-process-view"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Process views without a UI: another process's GPU frames (a shared dma-buf or IOSurface texture, or shared memory) for an app to draw, with input, resizing and a view that restarts"
+
+# The wire, the socket and the frames' memory are architect main's
+# `features/process-view` (7e36656), unchanged. What needs the app's UI
+# (the Blitz widget, the Dioxus pane), extensions and the demo stayed on
+# main; see README.md.
+
+[features]
+default = []
+# The app's side, UI-free: the sessions (programs started, read,
+# restarted) and the per-device frame importer a widget calls from its
+# paint.
+host = ["dep:wgpu", "dep:ash"]
+# The program's side for a renderer that is not Vello (a Bevy app on the
+# same wgpu): the ring of frames it exports, and the hello's adapter.
+guest-frames = ["dep:wgpu", "dep:ash"]
+
+[dependencies]
+thiserror = "2"
+rustix = { version = "1", features = ["net", "fs", "mm", "event", "process", "shm", "time"] }
+wgpu = { version = "30", optional = true }
+ash = { version = "0.38", optional = true }
+
+# macOS: frames as IOSurfaces (src/surface.rs), which travel as Mach
+# ports, and the Metal textures made over them. The same objc2 as wgpu's
+# Metal backend, so a program on another wgpu wraps the texture itself.
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "libc", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "objc2-io-surface", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
+
+[dev-dependencies]
+# The tests use both sides (the session tests run this test binary as
+# their view program).
+architect-process-view = { path = ".", features = ["host", "guest-frames"] }
+pollster = "0.4"
+tempfile = "3"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
