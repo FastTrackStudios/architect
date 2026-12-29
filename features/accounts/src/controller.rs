@@ -17,6 +17,10 @@ use crate::store::{AccountStore, ActiveSession};
 /// A session that ends within this long is renewed at start.
 const RENEW_WITHIN_SECS: i64 = 24 * 60 * 60;
 
+/// How many sessions one check asks about, when each was renewed
+/// elsewhere before the answer came.
+const ASK_AT_MOST: u32 = 3;
+
 /// How long a browser sign-in waits for its person.
 const SIGN_IN_WAIT: Duration = Duration::from_mins(10);
 
@@ -656,14 +660,8 @@ impl Accounts {
     /// needing to sign in again. Unreachable is fine (offline).
     async fn check(&self, key: &str) {
         let held = self.0.sessions.lock().await;
-        let Ok(Some(session)) = self.0.store.session(key) else {
+        let Some((session, answer)) = self.ask(key).await else {
             return;
-        };
-        let now = unix_now();
-        let answer = if session.expires_within(now, RENEW_WITHIN_SECS) {
-            self.0.issuer.refresh(&session.token).await
-        } else {
-            self.0.issuer.session(&session.token).await
         };
         match answer {
             Ok(signed) => {
@@ -683,6 +681,36 @@ impl Accounts {
             }
             Err(_) => {}
         }
+    }
+
+    /// Asks the issuer about the session kept for `key`, renewing one about
+    /// to end: the session asked about, and the answer. `None` when there
+    /// is nothing to act on.
+    ///
+    /// Another window or app on this device can keep its sessions in the
+    /// same store, and the lock on `sessions` doesn't reach it. So a
+    /// refusal counts only for the session the store still holds: one
+    /// renewed there meanwhile is asked about instead.
+    async fn ask(&self, key: &str) -> Option<(StoredSession, Result<SignedIn, IssuerError>)> {
+        let mut session = self.0.store.session(key).ok()??;
+        for _ in 0..ASK_AT_MOST {
+            let answer = if session.expires_within(unix_now(), RENEW_WITHIN_SECS) {
+                self.0.issuer.refresh(&session.token).await
+            } else {
+                self.0.issuer.session(&session.token).await
+            };
+            if !answer.as_ref().is_err_and(IssuerError::ends_session) {
+                return Some((session, answer));
+            }
+            match self.0.store.session(key) {
+                Ok(Some(kept)) if kept.token != session.token => session = kept,
+                Ok(_) => return Some((session, answer)),
+                // What is kept can't be read now: the next check asks.
+                Err(_) => return None,
+            }
+        }
+        // Renewed there again and again: the next check asks.
+        None
     }
 
     /// At start: checks the active account's session.

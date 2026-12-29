@@ -382,16 +382,21 @@ impl Issuer {
 
     /// A fresh session for `token` (the old one ends).
     ///
+    /// An answer lost on the way is asked for once more, at once: the
+    /// issuer may have renewed the session already, and gives the same
+    /// answer to the old token only for a short while.
+    ///
     /// # Errors
     ///
     /// [`IssuerError::SessionExpired`] when it is no longer valid.
     pub async fn refresh(&self, token: &str) -> Result<SignedIn, IssuerError> {
         let (me, client, token) = (self.clone(), self.auth(), token.to_owned());
         self.run(async move {
-            let bundle = client
-                .refresh_session(token)
-                .await
-                .map_err(|e| me.error(e))?;
+            let answer = match client.refresh_session(token.clone()).await {
+                Err(e) if e.is_retryable() => client.refresh_session(token).await,
+                answer => answer,
+            };
+            let bundle = answer.map_err(|e| me.error(e))?;
             Ok(me.signed_in(bundle))
         })
         .await

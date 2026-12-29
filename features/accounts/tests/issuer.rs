@@ -8,11 +8,14 @@
     clippy::indexing_slicing
 )]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use architect::action::ActionList;
-use architect_accounts::{AccountStore, Accounts, Issuer, IssuerError, MemorySecrets, Status};
+use architect_accounts::{
+    AccountStore, Accounts, Issuer, IssuerError, MemorySecrets, SecretError, SecretStore, Status,
+};
 use architect_auth::db::{AuthSeaOrmStorage, Migrator};
 use auth_server::{ServerConfig, server};
 use axum::body::Body;
@@ -455,4 +458,165 @@ async fn a_sign_in_cancelled_leaves_the_app_as_it_was() {
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(a.active().is_none());
+}
+
+/// A store shared with another window: its next `get` answers what was
+/// there before that window renewed the session.
+#[derive(Default)]
+struct SharedSecrets {
+    kept: MemorySecrets,
+    before: Mutex<Option<String>>,
+}
+
+impl SecretStore for SharedSecrets {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        let before = self.before.lock().unwrap().take();
+        before.map_or_else(|| self.kept.get(key), |json| Ok(Some(json)))
+    }
+
+    fn set(&self, key: &str, secret: &str) -> Result<(), SecretError> {
+        self.kept.set(key, secret)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        self.kept.delete(key)
+    }
+}
+
+/// Ada, signed in at `origin`, her session in `secrets`.
+async fn ada(origin: &str, secrets: Arc<dyn SecretStore>) -> (Accounts, String) {
+    let store = Arc::new(AccountStore::in_memory(secrets));
+    let a = Accounts::new(store, Issuer::new(origin), "architect-test").without_browser();
+    let key = a
+        .sign_in_password("ada@local.test", PASSWORD)
+        .await
+        .unwrap()
+        .key();
+    // What signing in starts in the background is done: nothing else
+    // reads the store from here on.
+    until("ada's orgs", || {
+        a.orgs().orgs.iter().any(|o| o.slug == "acme")
+    })
+    .await;
+    (a, key)
+}
+
+fn kept(a: &Accounts, key: &str) -> Option<String> {
+    a.store().session(key).unwrap().map(|s| s.token)
+}
+
+fn needs_sign_in(a: &Accounts) -> bool {
+    a.active().is_some_and(|x| x.needs_sign_in)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_another_window_renewed_is_the_one_asked_about() {
+    let (origin, _) = issuer().await;
+    let secrets = Arc::new(SharedSecrets::default());
+    let (a, key) = ada(&origin, secrets.clone()).await;
+
+    // The other window renews it twice, so the issuer knows the first one
+    // no more, and this window has read the first one just before.
+    let first = a.store().session(&key).unwrap().unwrap();
+    let second = a.issuer().refresh(&first.token).await.unwrap().session;
+    let third = a.issuer().refresh(&second.token).await.unwrap().session;
+    let refused = a.issuer().refresh(&first.token).await.err();
+    assert!(
+        refused.as_ref().is_some_and(IssuerError::ends_session),
+        "{refused:?}"
+    );
+    a.store().update_session(&key, &third).unwrap();
+    *secrets.before.lock().unwrap() = Some(serde_json::to_string(&first).unwrap());
+
+    // A session of the test's issuer ends within the day: checking renews.
+    a.start();
+    until("the check to read the first one", || {
+        secrets.before.lock().unwrap().is_none()
+    })
+    .await;
+    until("the renewal", || {
+        needs_sign_in(&a) || kept(&a, &key).is_some_and(|t| t != third.token)
+    })
+    .await;
+    assert!(!needs_sign_in(&a), "still signed in");
+    let now = kept(&a, &key).unwrap();
+    assert!(
+        a.issuer().session(&now).await.is_ok(),
+        "and with a good one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_issuer_ended_needs_signing_in_again() {
+    let (origin, _) = issuer().await;
+    let (a, key) = ada(&origin, Arc::new(MemorySecrets::new())).await;
+    let token = kept(&a, &key).unwrap();
+    a.issuer().sign_out(&token).await.unwrap();
+    a.start();
+    until("the refusal", || needs_sign_in(&a)).await;
+    assert_eq!(kept(&a, &key), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_whose_answer_was_lost_is_asked_for_once_more() {
+    let (_, app) = issuer().await;
+    // An issuer whose first `lost` answers to a renewal don't arrive, and
+    // which answers the same to the same renewal asked for again.
+    let renewals = Arc::new(AtomicUsize::new(0));
+    let lost = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::new(tokio::sync::Mutex::new(None::<axum::body::Bytes>));
+    let (seen, losing) = (renewals.clone(), lost.clone());
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let (seen, losing, answered) = (seen.clone(), losing.clone(), answered.clone());
+            async move {
+                if request.uri().path() != "/auth/refresh" {
+                    return next.run(request).await;
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut answered = answered.lock().await;
+                if answered.is_none() {
+                    let answer = next.run(request).await;
+                    assert_eq!(answer.status(), StatusCode::OK);
+                    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+                    *answered = Some(body.unwrap());
+                }
+                if losing.load(Ordering::SeqCst) > 0 {
+                    losing.fetch_sub(1, Ordering::SeqCst);
+                    return axum::response::IntoResponse::into_response(StatusCode::BAD_GATEWAY);
+                }
+                axum::response::IntoResponse::into_response((
+                    [(header::CONTENT_TYPE, "application/json")],
+                    answered.clone().unwrap(),
+                ))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (a, key) = ada(&origin, Arc::new(MemorySecrets::new())).await;
+    let first = kept(&a, &key).unwrap();
+
+    // Lost twice: couldn't be reached, and everything stays as it is.
+    lost.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        a.issuer().refresh(&first).await,
+        Err(IssuerError::Unreachable { .. })
+    ));
+    assert_eq!(renewals.load(Ordering::SeqCst), 2, "asked twice, no more");
+    assert_eq!(kept(&a, &key).as_deref(), Some(first.as_str()));
+
+    // Lost once: the next answer is the renewed session.
+    lost.store(1, Ordering::SeqCst);
+    a.start();
+    until("the renewal", || {
+        needs_sign_in(&a) || kept(&a, &key).is_some_and(|t| t != first)
+    })
+    .await;
+    assert_eq!(renewals.load(Ordering::SeqCst), 4);
+    assert!(!needs_sign_in(&a));
+    let now = kept(&a, &key).unwrap();
+    assert!(a.issuer().session(&now).await.is_ok());
 }
